@@ -415,6 +415,13 @@ class PlaywrightFetcher:
         return None
 
     async def __aenter__(self) -> PlaywrightFetcher:
+        try:
+            return await self._open_browser()
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
+
+    async def _open_browser(self) -> PlaywrightFetcher:
         """Create browser instance for this fetcher."""
         if not _check_playwright():
             raise ImportError(
@@ -442,7 +449,13 @@ class PlaywrightFetcher:
             launch_options["proxy"] = {"server": self._network.proxy}
             logger.info("Using Playwright proxy: %s", self._network.proxy)
 
-        self._browser = await self._playwright.chromium.launch(**launch_options)
+        cdp_endpoint = os.getenv("ARTICLE_EXTRACTOR_CDP_ENDPOINT")
+        if cdp_endpoint:
+            self._browser = await self._playwright.chromium.connect_over_cdp(
+                cdp_endpoint, timeout=self.timeout
+            )
+        else:
+            self._browser = await self._playwright.chromium.launch(**launch_options)
 
         # Create context with realistic settings
         selected_user_agent = _select_user_agent(
@@ -454,6 +467,8 @@ class PlaywrightFetcher:
             "locale": "en-US",
             "timezone_id": "America/New_York",
         }
+        if cdp_endpoint and self._network.proxy:
+            context_options["proxy"] = {"server": self._network.proxy}
 
         storage_file = self.storage_state_file
         storage_label: str
@@ -500,34 +515,34 @@ class PlaywrightFetcher:
 
         storage_configured = self.storage_state_file is not None
 
-        # Save storage state before closing
-        if self._context:
-            if storage_configured:
-                try:
-                    payload = await self._context.storage_state()
-                    await self._persist_storage_payload(normalize_payload(payload))
-                except Exception as e:
-                    logger.warning(f"Failed to save storage state: {e}")
-            else:
-                self._log_diagnostic(
-                    "Skipping storage persistence on shutdown (disabled)",
-                    extra={"storage_enabled": False},
-                )
-
-            await self._context.close()
+        try:
+            async with contextlib.AsyncExitStack() as cleanup:
+                if self._playwright:
+                    cleanup.push_async_callback(self._playwright.stop)
+                if self._browser:
+                    cleanup.push_async_callback(self._browser.close)
+                if self._context:
+                    cleanup.push_async_callback(self._context.close)
+                    if storage_configured:
+                        try:
+                            payload = await self._context.storage_state()
+                            await self._persist_storage_payload(
+                                normalize_payload(payload)
+                            )
+                        except Exception as e:
+                            logger.warning(f"Failed to save storage state: {e}")
+                    else:
+                        self._log_diagnostic(
+                            "Skipping storage persistence on shutdown (disabled)",
+                            extra={"storage_enabled": False},
+                        )
+        finally:
             self._context = None
-
-        if self._browser:
-            await self._browser.close()
             self._browser = None
-
-        if self._playwright:
-            await self._playwright.stop()
             self._playwright = None
-
-        self._semaphore = None
-        self._storage_lock = None
-        self._storage_snapshot = None
+            self._semaphore = None
+            self._storage_lock = None
+            self._storage_snapshot = None
         logger.info("Playwright browser closed")
 
     async def fetch(

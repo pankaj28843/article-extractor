@@ -51,6 +51,28 @@ docker stop article-extractor-tuned
 
 ## Networking Controls
 
+### Reuse a dedicated headless browser
+
+Set `ARTICLE_EXTRACTOR_CDP_ENDPOINT=http://localhost:9222` to connect
+Playwright to an externally managed Chromium browser instead of launching one
+for each fetcher. Keep that endpoint on a private network or loopback interface;
+it grants control of the browser. Use a dedicated extraction browser.
+
+Each fetcher still creates and closes its own isolated browser context. It does
+not use the browser's default tabs, cookies, or history. Storage remains opt-in;
+leave `ARTICLE_EXTRACTOR_STORAGE_STATE_FILE` unset for fresh sessions. Request
+proxies apply to the new context. Closing the fetcher disconnects Playwright
+without shutting down the externally managed browser. The browser's owner must
+restart it after crashes and apply CPU, memory, and process limits as appropriate.
+An unavailable configured endpoint fails the fetch rather than launching extra
+browsers. Leave the variable unset to retain standalone browser launches.
+
+The Docker image includes Tini to reap orphaned browser children. Validate
+alternate-port health, browser extraction, orphan reaping, and graceful shutdown
+with `scripts/docker-playwright-smoke.sh article-extractor:test` after building
+that image. Add `cdp` as the second argument to verify persistent-browser reuse,
+cookie isolation, tab cleanup, and independent browser shutdown.
+
 **Arrange**
 - Proxy credentials if required.
 - Playwright extras installed for headed sessions.
