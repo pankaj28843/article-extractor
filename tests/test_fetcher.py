@@ -64,6 +64,121 @@ def _install_dummy_playwright(monkeypatch):
     monkeypatch.setitem(sys.modules, "playwright.async_api", dummy_module)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "error_type"),
+    [
+        ("start", RuntimeError),
+        ("launch", RuntimeError),
+        ("context", RuntimeError),
+        ("context", asyncio.CancelledError),
+    ],
+)
+async def test_browser_startup_failure_releases_started_resources(
+    monkeypatch, stage, error_type
+):
+    from article_extractor import PlaywrightFetcher
+    from article_extractor import fetcher as fetcher_module
+
+    browser = AsyncMock()
+    driver = SimpleNamespace(
+        chromium=SimpleNamespace(launch=AsyncMock(return_value=browser)),
+        stop=AsyncMock(),
+    )
+    manager = SimpleNamespace(start=AsyncMock(return_value=driver))
+    failing_call = {
+        "start": manager.start,
+        "launch": driver.chromium.launch,
+        "context": browser.new_context,
+    }[stage]
+    failing_call.side_effect = error_type("browser startup failed")
+    monkeypatch.setattr(fetcher_module, "_playwright_available", True)
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.async_api",
+        SimpleNamespace(async_playwright=lambda: manager),
+    )
+    fetcher = PlaywrightFetcher()
+
+    with pytest.raises(error_type, match="browser startup failed"):
+        async with fetcher:
+            pytest.fail("Startup should fail before entering the context")
+
+    if stage != "start":
+        driver.stop.assert_awaited_once()
+    if stage == "context":
+        browser.close.assert_awaited_once()
+    assert fetcher._playwright is None
+    assert fetcher._browser is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_resource", ["context", "browser", "driver"])
+async def test_browser_shutdown_failure_still_releases_other_resources(
+    failing_resource,
+):
+    from article_extractor import PlaywrightFetcher
+
+    fetcher = PlaywrightFetcher(network=NetworkOptions(storage_state_path=None))
+    context, browser, driver = AsyncMock(), AsyncMock(), AsyncMock()
+    fetcher._context, fetcher._browser, fetcher._playwright = context, browser, driver
+    failing_call = {
+        "context": context.close,
+        "browser": browser.close,
+        "driver": driver.stop,
+    }[failing_resource]
+    failing_call.side_effect = RuntimeError("browser shutdown failed")
+
+    with pytest.raises(RuntimeError, match="browser shutdown failed"):
+        await fetcher.__aexit__(None, None, None)
+
+    context.close.assert_awaited_once()
+    browser.close.assert_awaited_once()
+    driver.stop.assert_awaited_once()
+    assert fetcher._context is None
+    assert fetcher._browser is None
+    assert fetcher._playwright is None
+
+
+@pytest.mark.asyncio
+async def test_cdp_reuses_browser_with_fresh_context_and_context_proxy(monkeypatch):
+    from article_extractor import PlaywrightFetcher
+    from article_extractor import fetcher as fetcher_module
+
+    browser = AsyncMock()
+    driver = SimpleNamespace(
+        chromium=SimpleNamespace(
+            launch=AsyncMock(), connect_over_cdp=AsyncMock(return_value=browser)
+        ),
+        stop=AsyncMock(),
+    )
+    monkeypatch.setenv("ARTICLE_EXTRACTOR_CDP_ENDPOINT", "http://localhost:9222")
+    monkeypatch.setattr(fetcher_module, "_playwright_available", True)
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.async_api",
+        SimpleNamespace(
+            async_playwright=lambda: SimpleNamespace(
+                start=AsyncMock(return_value=driver)
+            )
+        ),
+    )
+    network = NetworkOptions(
+        proxy="http://proxy.example.com:8080", storage_state_path=None
+    )
+    async with PlaywrightFetcher(network=network):
+        driver.chromium.launch.assert_not_awaited()
+        driver.chromium.connect_over_cdp.assert_awaited_once_with(
+            "http://localhost:9222", timeout=30000
+        )
+        options = browser.new_context.await_args.kwargs
+        assert options["proxy"] == {"server": network.proxy}
+        assert "storage_state" not in options
+    browser.new_context.return_value.close.assert_awaited_once()
+    browser.close.assert_awaited_once()
+    driver.stop.assert_awaited_once()
+
+
 def test_augment_context_merges_without_none():
     from article_extractor import fetcher as fetcher_module
 
@@ -850,14 +965,14 @@ class TestPlaywrightFetcherContextManager:
         from article_extractor import PlaywrightFetcher
 
         monkeypatch.setenv("HTTP_PROXY", "http://proxy:8080")
+        _install_dummy_playwright(monkeypatch)
 
         fetcher = PlaywrightFetcher()
 
-        try:
-            async with fetcher:
-                pass
-        except ImportError:
-            pytest.skip("Playwright not installed")
+        async with fetcher:
+            assert fetcher._playwright.launch_kwargs["proxy"] == {
+                "server": "http://proxy:8080"
+            }
 
     async def test_aenter_initializes_browser_and_context(self, monkeypatch, tmp_path):
         """__aenter__ should launch browser, load storage, and create semaphore."""

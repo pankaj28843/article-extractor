@@ -38,6 +38,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && \
     apt-get install -y --no-install-recommends \
         curl \
+        tini \
         libasound2 \
         libatk-bridge2.0-0 \
         libatk1.0-0 \
@@ -118,4 +119,5 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -fsS --max-time 2 "http://localhost:${PORT:-3000}/health" || exit 1
 
 # Default: Run uvicorn server
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["sh", "-c", "exec uvicorn article_extractor.server:app --host ${HOST:-0.0.0.0} --port ${PORT:-3000} --log-level ${LOG_LEVEL:-info} --proxy-headers --forwarded-allow-ips='*' --lifespan=auto --workers ${WEB_CONCURRENCY:-2}"]
